@@ -10,8 +10,9 @@ import subprocess
 import tkinter as tk
 from datetime import date, timedelta
 from decimal import Decimal
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
+from efaktura import Client, EFakturaError, Signer, DEFAULT_BASE_URL, sync_incoming
 from core import (Books, BooksError, TYPES, VAT_RATES, STATUS_LABELS, D, fmt, parse_date,
                   show_date, from_cents)
 
@@ -28,7 +29,7 @@ def guard(fn):
     def wrapper(self, *a, **kw):
         try:
             return fn(self, *a, **kw)
-        except BooksError as e:
+        except (BooksError, EFakturaError) as e:
             messagebox.showwarning(APP_TITLE, str(e), parent=self.winfo_toplevel())
         except Exception as e:  # неочекувана грешка
             messagebox.showerror(APP_TITLE, f"Неочекувана грешка:\n{e}", parent=self.winfo_toplevel())
@@ -473,8 +474,7 @@ class ExpensesTab(ttk.Frame):
         if not s:
             return
         if messagebox.askyesno(APP_TITLE, "Да се избрише трошокот и неговото книжење?", parent=self):
-            with self.app.books.db:
-                self.app.books.db.execute("DELETE FROM journal_entries WHERE id=? AND kind='expense'", (int(s[0]),))
+            self.app.books.delete_expense(int(s[0]))
             self.app.refresh_all()
 
 
@@ -836,6 +836,290 @@ class SettingsTab(ttk.Frame):
             messagebox.showinfo(APP_TITLE, f"Резервната копија е зачувана:\n{path}", parent=self)
 
 
+# ------------------------------------------------------------------ е-Фактура
+class EFSettingsDialog(Dialog):
+    FIELDS = [("ef_base_url", "Адреса на API (тест-околина)"), ("ef_eujp_id", "EUJP-ID"),
+              ("ef_edb", "ЕДБ на фирмата"), ("ef_cert_path", "Сертификат (.p12 / .pfx)"),
+              ("ef_cert_serial", "Сериски број на сертификат (празно = автоматски)")]
+
+    def __init__(self, master, books):
+        super().__init__(master, "Поставки за е-Фактура")
+        self.b = books
+        s = books.get_settings()
+        f = ttk.Frame(self, padding=12)
+        f.pack()
+        self.v = {}
+        for i, (k, label) in enumerate(self.FIELDS):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=4)
+            var = tk.StringVar(value=s.get(k) or (s.get("tax_id", "") if k == "ef_edb" else ""))
+            ttk.Entry(f, textvariable=var, width=52).grid(row=i, column=1, padx=8)
+            self.v[k] = var
+        ttk.Button(f, text="Избери…", command=self.browse).grid(row=3, column=2)
+        ttk.Label(f, text="Лозинката на сертификатот не се чува, се бара еднаш по стартување.",
+                  foreground="#666").grid(row=len(self.FIELDS), column=0, columnspan=3, sticky="w", pady=(6, 0))
+        bar = ttk.Frame(f)
+        bar.grid(row=len(self.FIELDS) + 1, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(bar, text="Откажи", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Зачувај", command=self.save).pack(side="right")
+
+    def browse(self):
+        p = filedialog.askopenfilename(parent=self, filetypes=[("Сертификат", "*.p12 *.pfx"), ("Сите", "*.*")])
+        if p:
+            self.v["ef_cert_path"].set(p)
+
+    def save(self):
+        self.b.set_settings({k: v.get().strip() for k, v in self.v.items()})
+        self.result = True
+        self.destroy()
+
+
+class InboxEditDialog(Dialog):
+    def __init__(self, master, books, row):
+        super().__init__(master, f"Фактура {row['doc_number']}")
+        self.b, self.row = books, row
+        self.exp = books.list_accounts("expense")
+        f = ttk.Frame(self, padding=12)
+        f.pack()
+        info = (f"Износ: основица {fmt(row['net'])}, ДДВ {fmt(row['vat'])}, вкупно {fmt(row['gross'])}"
+                f"   |   ЕДБ на добавувач: {row['seller_tin']}")
+        ttk.Label(f, text=info, foreground="#444").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.supplier = tk.StringVar(value=row["supplier_name"])
+        self.desc = tk.StringVar(value=row["description"])
+        ttk.Label(f, text="Добавувач").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.supplier, width=50).grid(row=1, column=1, padx=8)
+        ttk.Label(f, text="Опис").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(f, textvariable=self.desc, width=50).grid(row=2, column=1, padx=8)
+        ttk.Label(f, text="Вид на трошок").grid(row=3, column=0, sticky="w", pady=3)
+        self.acc = ttk.Combobox(f, state="readonly", width=47,
+                                values=[f"{a['code']} - {a['name']}" for a in self.exp])
+        self.acc.current(next((i for i, a in enumerate(self.exp) if a["code"] == row["expense_account"]), 0))
+        self.acc.grid(row=3, column=1, padx=8)
+        ttk.Label(f, text="Плаќање").grid(row=4, column=0, sticky="w", pady=3)
+        self.pays = ["100 - Платено преку жиро-сметка", "102 - Платено од благајна",
+                     "220 - Неплатено (обврска кон добавувач)"]
+        self.pay = ttk.Combobox(f, state="readonly", width=47, values=self.pays)
+        self.pay.current(next((i for i, p in enumerate(self.pays) if p[:3] == row["pay_account"]), 2))
+        self.pay.grid(row=4, column=1, padx=8)
+        bar = ttk.Frame(f)
+        bar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bar, text="Откажи", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Зачувај и книжи", command=lambda: self.save(True)).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Зачувај", command=lambda: self.save(False)).pack(side="right")
+
+    @guard
+    def save(self, book):
+        self.b.update_inbox(self.row["euid"], self.supplier.get(), self.desc.get(),
+                            self.exp[self.acc.current()]["code"], self.pay.get()[:3])
+        if book:
+            self.b.book_inbox(self.row["euid"])
+        self.result = True
+        self.destroy()
+
+
+class RejectDialog(Dialog):
+    def __init__(self, master, reasons):
+        super().__init__(master, "Одбиј фактура")
+        self.reasons = reasons
+        f = ttk.Frame(self, padding=12)
+        f.pack()
+        ttk.Label(f, text="Причина").grid(row=0, column=0, sticky="w")
+        self.box = ttk.Combobox(f, state="readonly", width=70,
+                                values=[f"{r['code']} - {r['rejectReason']}" for r in reasons])
+        self.box.current(0)
+        self.box.grid(row=0, column=1, padx=8, pady=4)
+        ttk.Label(f, text="Коментар").grid(row=1, column=0, sticky="w")
+        self.comment = tk.StringVar()
+        ttk.Entry(f, textvariable=self.comment, width=72).grid(row=1, column=1, padx=8, pady=4)
+        bar = ttk.Frame(f)
+        bar.grid(row=2, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(bar, text="Откажи", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Одбиј фактура", command=self.ok).pack(side="right")
+
+    def ok(self):
+        self.result = (self.reasons[self.box.current()]["code"], self.comment.get().strip())
+        self.destroy()
+
+
+class EFakturaTab(ttk.Frame):
+    STATES = {0: "new", 1: "booked", 2: "ignored", 3: None}
+
+    def __init__(self, master, app):
+        super().__init__(master, padding=8)
+        self.app = app
+        self.note = ttk.Label(self, text="", foreground="#a05a00")
+        self.note.pack(anchor="w")
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=(4, 2))
+        ttk.Button(bar, text="Поставки", command=self.settings).pack(side="left")
+        ttk.Button(bar, text="Тест на врска", command=self.test).pack(side="left", padx=4)
+        ttk.Label(bar, text="  Од").pack(side="left")
+        self.d1 = tk.StringVar(value=(date.today() - timedelta(days=60)).strftime("%d.%m.%Y"))
+        self.d2 = tk.StringVar(value=today_s())
+        ttk.Entry(bar, textvariable=self.d1, width=11).pack(side="left", padx=3)
+        ttk.Label(bar, text="до").pack(side="left")
+        ttk.Entry(bar, textvariable=self.d2, width=11).pack(side="left", padx=3)
+        ttk.Button(bar, text="Освежи од УЈП", command=self.sync).pack(side="left", padx=4)
+        self.filter = ttk.Combobox(bar, state="readonly", width=12, values=["Нови", "Книжени", "Игнорирани", "Сите"])
+        self.filter.current(0)
+        self.filter.pack(side="right")
+        self.filter.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(bar, text="Прикажи:").pack(side="right", padx=4)
+        bar2 = ttk.Frame(self)
+        bar2.pack(fill="x", pady=(2, 6))
+        for text, cmd in [("Уреди", self.edit), ("Книжи", self.book), ("Игнорирај", self.ignore),
+                          ("Прифати кај УЈП", self.accept), ("Одбиј кај УЈП", self.reject), ("PDF", self.pdf)]:
+            ttk.Button(bar2, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        f, self.tree = make_tree(self, [("date", "Датум", 85, "w"), ("num", "Документ", 100, "w"),
+                                        ("sup", "Добавувач", 220, "w"), ("net", "Основица", 90, "e"),
+                                        ("vat", "ДДВ", 80, "e"), ("gross", "Вкупно", 95, "e"),
+                                        ("st", "Статус кај УЈП", 130, "w"), ("loc", "Кај нас", 80, "w")], height=16)
+        f.pack(fill="both", expand=True)
+        self.tree.tag_configure("storno", foreground="#b00020")
+        self.tree.tag_configure("done", foreground="#666666")
+        self.tree.bind("<Double-1>", lambda e: self.edit())
+        self.info = ttk.Label(self, text="")
+        self.info.pack(anchor="e", pady=(6, 0))
+
+    LOC = {"new": "Нова", "booked": "Книжена", "ignored": "Игнорирана"}
+
+    def refresh(self):
+        s = self.app.books.get_settings()
+        url = s.get("ef_base_url", "")
+        self.note.config(text="Тест-околина на УЈП: фактурите немаат правна важност." if "test" in url else "")
+        clear(self.tree)
+        total = Decimal(0)
+        for r in self.app.books.list_inbox(self.STATES[self.filter.current()]):
+            tag = "storno" if r["status_code"] == "07" else ("done" if r["local_state"] != "new" else "")
+            if r["local_state"] == "new" and r["status_code"] != "07":
+                total += r["gross"]
+            self.tree.insert("", "end", iid=r["euid"], tags=(tag,), values=(
+                show_date(r["doc_date"]), r["doc_number"], r["supplier_name"] or r["seller_tin"],
+                fmt(r["net"]), fmt(r["vat"]), fmt(r["gross"]), r["status_name"], self.LOC[r["local_state"]]))
+        self.info.config(text=f"Нови (некнижени) фактури вкупно: {fmt(total)}")
+
+    def selected(self):
+        s = self.tree.selection()
+        if not s:
+            messagebox.showinfo(APP_TITLE, "Изберете фактура од листата.", parent=self)
+            return None
+        return s[0]
+
+    def _busy(self, on):
+        self.winfo_toplevel().config(cursor="watch" if on else "")
+        self.update_idletasks()
+
+    @guard
+    def settings(self):
+        if EFSettingsDialog(self, self.app.books).show():
+            self.app.ef_password = None
+            self.refresh()
+
+    @guard
+    def test(self):
+        self._busy(True)
+        try:
+            c = self.app.ef_client(signed=False)
+            t = c.server_time()
+            n = len(c.currencies())
+        finally:
+            self._busy(False)
+        messagebox.showinfo(APP_TITLE, f"Врската работи.\nСерверско време: {t}\nПоддржани валути: {n}\n\n"
+                            "Ова ги проверува адресата, EUJP-ID и ЕДБ. Потписот на сертификатот се "
+                            "проверува при „Освежи од УЈП“.", parent=self)
+
+    @guard
+    def sync(self):
+        d1, d2 = parse_date(self.d1.get()), parse_date(self.d2.get())
+        self._busy(True)
+        try:
+            c = self.app.ef_client(signed=True)
+            r = sync_incoming(self.app.books, c, d1, d2)
+        finally:
+            self._busy(False)
+        self.app.refresh_all()
+        msg = f"Пронајдени фактури: {r['total']} (нови: {r['new']}, освежени: {r['updated']})."
+        if r["unknown_suppliers"]:
+            msg += f"\nИме не е пронајдено за {r['unknown_suppliers']} добавувач(и). Внесете го рачно со „Уреди“."
+        messagebox.showinfo(APP_TITLE, msg, parent=self)
+
+    @guard
+    def edit(self):
+        euid = self.selected()
+        if euid and InboxEditDialog(self, self.app.books, self.app.books.get_inbox(euid)).show():
+            self.app.refresh_all()
+
+    @guard
+    def book(self):
+        euid = self.selected()
+        if not euid:
+            return
+        r = self.app.books.get_inbox(euid)
+        if not r["supplier_name"]:
+            raise BooksError("Прво внесете добавувач со „Уреди“.")
+        if messagebox.askyesno(APP_TITLE, f"Да се книжи фактура {r['doc_number']} од {r['supplier_name']} "
+                               f"на износ {fmt(r['gross'])}?\nВид: {r['expense_account']}, плаќање: {r['pay_account']}.",
+                               parent=self):
+            self.app.books.book_inbox(euid)
+            self.app.refresh_all()
+
+    @guard
+    def ignore(self):
+        euid = self.selected()
+        if euid:
+            self.app.books.ignore_inbox(euid, self.app.books.get_inbox(euid)["local_state"] != "ignored")
+            self.app.refresh_all()
+
+    @guard
+    def accept(self):
+        euid = self.selected()
+        if euid and messagebox.askyesno(APP_TITLE, "Да се прифати фактурата кај УЈП? Ова се праќа до УЈП и "
+                                        "до издавачот.", parent=self):
+            self._busy(True)
+            try:
+                self.app.ef_client(signed=True).accept_reject(euid, True)
+            finally:
+                self._busy(False)
+            messagebox.showinfo(APP_TITLE, "Фактурата е прифатена.", parent=self)
+
+    @guard
+    def reject(self):
+        euid = self.selected()
+        if not euid:
+            return
+        self._busy(True)
+        try:
+            c = self.app.ef_client(signed=True)
+            reasons = c.reject_reasons()
+        finally:
+            self._busy(False)
+        if not reasons:
+            raise BooksError("Не се добиени причини за одбивање од УЈП.")
+        res = RejectDialog(self, reasons).show()
+        if res and messagebox.askyesno(APP_TITLE, "Да се одбие фактурата кај УЈП? Ова се праќа до издавачот.",
+                                       parent=self):
+            c.accept_reject(euid, False, res[0], res[1])
+            messagebox.showinfo(APP_TITLE, "Фактурата е одбиена.", parent=self)
+
+    @guard
+    def pdf(self):
+        euid = self.selected()
+        if not euid:
+            return
+        r = self.app.books.get_inbox(euid)
+        self._busy(True)
+        try:
+            data = self.app.ef_client(signed=True).purchase_invoice_pdf(euid)
+        finally:
+            self._busy(False)
+        path = filedialog.asksaveasfilename(parent=self, defaultextension=".pdf",
+                                            initialfile=f"e-faktura-{r['doc_number'] or euid[:8]}.pdf",
+                                            filetypes=[("PDF", "*.pdf")])
+        if path:
+            with open(path, "wb") as fh:
+                fh.write(data)
+            open_file(path)
+
+
 # ------------------------------------------------------------------ главен прозорец
 class App(tk.Tk):
     def __init__(self, db_path=DB_PATH):
@@ -844,6 +1128,7 @@ class App(tk.Tk):
         self.geometry("1040x640")
         self.minsize(900, 520)
         self.books = Books(db_path)
+        self.ef_password = None
         style = ttk.Style(self)
         if "clam" in style.theme_names() and sys.platform.startswith("linux"):
             style.theme_use("clam")
@@ -851,7 +1136,8 @@ class App(tk.Tk):
         nb.pack(fill="both", expand=True, padx=6, pady=6)
         self.tabs = {}
         for key, label, cls in [("inv", "Фактури", InvoicesTab), ("cust", "Клиенти", CustomersTab),
-                                ("exp", "Трошоци", ExpensesTab), ("jr", "Дневник", JournalTab),
+                                ("exp", "Трошоци", ExpensesTab), ("ef", "е-Фактура", EFakturaTab),
+                                ("jr", "Дневник", JournalTab),
                                 ("acc", "Конта", AccountsTab), ("rep", "Извештаи", ReportsTab),
                                 ("set", "Поставки", SettingsTab)]:
             t = cls(nb, self)
@@ -862,6 +1148,30 @@ class App(tk.Tk):
         self.refresh_all()
         if not self.books.get_settings().get("company_name"):
             nb.select(self.tabs["set"])
+
+    def ef_client(self, signed=False):
+        s = self.books.get_settings()
+        eujp, edb = s.get("ef_eujp_id", "").strip(), (s.get("ef_edb") or s.get("tax_id", "")).strip()
+        if not eujp or not edb:
+            raise BooksError("Прво внесете EUJP-ID и ЕДБ во „Поставки“ на табот е-Фактура.")
+        signer = None
+        if signed:
+            path = s.get("ef_cert_path", "").strip()
+            if not path:
+                raise BooksError("Прво изберете сертификат (.p12/.pfx) во „Поставки“ на табот е-Фактура.")
+            pw = self.ef_password
+            if pw is None:
+                pw = simpledialog.askstring(APP_TITLE, "Лозинка на сертификатот:", show="*", parent=self)
+                if pw is None:
+                    raise BooksError("Откажано.")
+            try:
+                signer = Signer.from_p12(path, pw)
+            except EFakturaError:
+                self.ef_password = None
+                raise
+            self.ef_password = pw
+        return Client(s.get("ef_base_url") or DEFAULT_BASE_URL, eujp, edb, signer,
+                      s.get("ef_cert_serial", "").strip() or None)
 
     def refresh_all(self):
         for t in self.tabs.values():

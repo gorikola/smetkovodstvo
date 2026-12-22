@@ -49,6 +49,11 @@ DEFAULT_SETTINGS = {
     "bank_account": "",
     "currency": "МКД",
     "payment_days": "15",
+    "ef_base_url": "https://efakturatest.ujp.gov.mk/einvoice_api",
+    "ef_eujp_id": "",
+    "ef_edb": "",
+    "ef_cert_path": "",
+    "ef_cert_serial": "",
 }
 
 STATUS_LABELS = {"open": "Неплатена", "paid": "Платена", "canceled": "Сторнирана"}
@@ -144,6 +149,17 @@ CREATE TABLE IF NOT EXISTS invoice_items(
 CREATE INDEX IF NOT EXISTS ix_lines_entry ON journal_lines(entry_id);
 CREATE INDEX IF NOT EXISTS ix_lines_acc ON journal_lines(account_code);
 CREATE INDEX IF NOT EXISTS ix_entries_date ON journal_entries(date);
+CREATE TABLE IF NOT EXISTS einvoice_inbox(
+    euid TEXT PRIMARY KEY, status_code TEXT DEFAULT '', status_name TEXT DEFAULT '',
+    doc_number TEXT DEFAULT '', doc_date TEXT DEFAULT '', delivery_date TEXT DEFAULT '',
+    net INTEGER NOT NULL DEFAULT 0, vat INTEGER NOT NULL DEFAULT 0, gross INTEGER NOT NULL DEFAULT 0,
+    advance INTEGER NOT NULL DEFAULT 0, final INTEGER NOT NULL DEFAULT 0,
+    seller_tin TEXT DEFAULT '', supplier_name TEXT DEFAULT '', supplier_address TEXT DEFAULT '',
+    description TEXT DEFAULT '', expense_account TEXT NOT NULL DEFAULT '400',
+    pay_account TEXT NOT NULL DEFAULT '220',
+    local_state TEXT NOT NULL DEFAULT 'new' CHECK(local_state IN ('new','booked','ignored')),
+    entry_id INTEGER REFERENCES journal_entries(id) ON DELETE SET NULL,
+    fetched_at TEXT DEFAULT '');
 """
 
 
@@ -450,6 +466,121 @@ class Books:
             d["net"] = d["total"] - d["vat"]
             out.append(d)
         return out
+
+    # ---------- влезни е-фактури (преглед пред книжење) ----------
+    _INBOX_API = ("status_code", "status_name", "doc_number", "doc_date", "delivery_date",
+                  "net", "vat", "gross", "advance", "final")
+
+    def upsert_inbox(self, items):
+        """Додава нови и освежува податоци од УЈП. Вашите измени (добавувач, сметки, опис) остануваат."""
+        new = upd = 0
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db:
+            for it in items:
+                vals = {k: it.get(k, "") for k in self._INBOX_API}
+                for k in ("net", "vat", "gross", "advance", "final"):
+                    vals[k] = to_cents(it.get(k, 0))
+                if self.db.execute("SELECT 1 FROM einvoice_inbox WHERE euid=?", (it["euid"],)).fetchone():
+                    sets = ",".join(f"{k}=?" for k in vals)
+                    self.db.execute(f"UPDATE einvoice_inbox SET {sets}, seller_tin=?, fetched_at=? WHERE euid=?",
+                                    list(vals.values()) + [it.get("seller_tin", ""), now, it["euid"]])
+                    upd += 1
+                else:
+                    cols = ",".join(vals)
+                    q = ",".join("?" * len(vals))
+                    self.db.execute(
+                        f"INSERT INTO einvoice_inbox(euid,{cols},seller_tin,description,fetched_at) VALUES (?,{q},?,?,?)",
+                        [it["euid"]] + list(vals.values()) +
+                        [it.get("seller_tin", ""), f"е-Фактура {it.get('doc_number', '')}".strip(), now])
+                    new += 1
+        return new, upd
+
+    def inbox_missing_suppliers(self):
+        return [r[0] for r in self.db.execute(
+            "SELECT DISTINCT seller_tin FROM einvoice_inbox WHERE supplier_name='' AND seller_tin!=''")]
+
+    def set_inbox_supplier(self, tin, name, address=""):
+        with self.db:
+            self.db.execute("UPDATE einvoice_inbox SET supplier_name=?, supplier_address=? "
+                            "WHERE seller_tin=? AND supplier_name=''", (name, address, tin))
+
+    def _inbox_row(self, r):
+        d = dict(r)
+        for k in ("net", "vat", "gross", "advance", "final"):
+            d[k] = from_cents(d[k])
+        return d
+
+    def list_inbox(self, state=None):
+        sql, p = "SELECT * FROM einvoice_inbox", ()
+        if state:
+            sql += " WHERE local_state=?"
+            p = (state,)
+        return [self._inbox_row(r) for r in self.db.execute(sql + " ORDER BY doc_date DESC, euid", p)]
+
+    def get_inbox(self, euid):
+        r = self.db.execute("SELECT * FROM einvoice_inbox WHERE euid=?", (euid,)).fetchone()
+        if not r:
+            raise BooksError("Фактурата не постои во листата.")
+        return self._inbox_row(r)
+
+    def update_inbox(self, euid, supplier_name=None, description=None, expense_account=None, pay_account=None):
+        row = self.get_inbox(euid)
+        if row["local_state"] == "booked":
+            raise BooksError("Книжена фактура не може да се менува. Избришете го трошокот во табот „Трошоци“ "
+                             "за повторно да ја уредите.")
+        if expense_account is not None and self.get_account(expense_account)["type"] != "expense":
+            raise BooksError("Видот на трошок мора да биде сметка од тип 'Расходи'.")
+        if pay_account is not None and pay_account not in ("100", "102", "220"):
+            raise BooksError("Невалиден начин на плаќање.")
+        new = {"supplier_name": supplier_name, "description": description,
+               "expense_account": expense_account, "pay_account": pay_account}
+        new = {k: (v.strip() if isinstance(v, str) else v) for k, v in new.items() if v is not None}
+        if not new:
+            return
+        with self.db:
+            self.db.execute(f"UPDATE einvoice_inbox SET {','.join(k + '=?' for k in new)} WHERE euid=?",
+                            list(new.values()) + [euid])
+
+    def ignore_inbox(self, euid, ignore=True):
+        row = self.get_inbox(euid)
+        if row["local_state"] == "booked":
+            raise BooksError("Книжена фактура не може да се игнорира.")
+        with self.db:
+            self.db.execute("UPDATE einvoice_inbox SET local_state=? WHERE euid=?",
+                            ("ignored" if ignore else "new", euid))
+
+    def book_inbox(self, euid, iso_date=None):
+        """Ја книжи влезната е-фактура како трошок (трошок + влезен ДДВ / жиро, благајна или добавувач)."""
+        row = self.get_inbox(euid)
+        if row["local_state"] == "booked":
+            raise BooksError("Оваа фактура е веќе книжена.")
+        if row["status_code"] == "07":
+            raise BooksError("Фактурата е сторнирана кај УЈП и не може да се книжи.")
+        net, vat, gross = row["net"], row["vat"], row["gross"]
+        if net + vat != gross:
+            raise BooksError(f"Износите од УЈП не се совпаѓаат: основица {fmt(net)} + ДДВ {fmt(vat)} "
+                             f"≠ вкупно {fmt(gross)}. Проверете ја фактурата кај УЈП.")
+        if gross <= 0:
+            raise BooksError("Износот на фактурата е 0.")
+        day = iso_date or row["doc_date"] or date.today().isoformat()
+        desc = (f"{row['supplier_name']}: " if row["supplier_name"] else "") + (row["description"] or "е-Фактура")
+        lines = [(row["expense_account"], net, 0)]
+        if vat > 0:
+            lines.append(("130", vat, 0))
+        lines.append((row["pay_account"], 0, gross))
+        with self.db:
+            eid = self._post(day, desc, lines, "expense", row["doc_number"])
+            self.db.execute("UPDATE einvoice_inbox SET local_state='booked', entry_id=? WHERE euid=?", (eid, euid))
+        return eid
+
+    def delete_expense(self, entry_id):
+        """Го брише книжењето на трошок. Ако доаѓа од е-фактура, таа се враќа меѓу 'нови'."""
+        r = self.db.execute("SELECT kind FROM journal_entries WHERE id=?", (entry_id,)).fetchone()
+        if not r or r["kind"] != "expense":
+            raise BooksError("Изберете трошок.")
+        with self.db:
+            self.db.execute("UPDATE einvoice_inbox SET local_state='new', entry_id=NULL WHERE entry_id=?", (entry_id,))
+            self.db.execute("DELETE FROM journal_entries WHERE id=?", (entry_id,))
 
     # ---------- извештаи ----------
     def _sums(self, d1=None, d2=None):
